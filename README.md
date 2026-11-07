@@ -10,9 +10,6 @@
   <img src="docs/screenshots/icons.png" alt="Peeky Folders showing a Photos folder in icon view, with thumbnails and file sizes" width="720">
 </p>
 
-> [!NOTE]
-> Vibe coded with [Claude Code](https://claude.com/claude-code), with me directing and testing.
-
 <table>
   <tr>
     <td width="50%"><img src="docs/screenshots/list.png" alt="List view of a Weekend Trip folder with subfolders, sizes, dates and kinds"></td>
