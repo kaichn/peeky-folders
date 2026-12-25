@@ -1,11 +1,11 @@
 #!/bin/bash
 # Builds "Peeky Folders.app" (host app + embedded Quick Look extension).
 # No Xcode project needed: swiftc for the code, actool for the icon
-# (Resources/AppIcon.icon, editable in Icon Composer). Ad-hoc signed.
+# (Resources/AppIcon.icon, editable in Icon Composer). Ad-hoc signed, except releases.
 #
 #   ./build.sh            -> build/Peeky Folders.app for this Mac
 #   ./build.sh install    -> build, then replace ~/Applications/Peeky Folders.app
-#   ./build.sh release    -> universal (Apple silicon + Intel) build, zipped in dist/ for GitHub
+#   ./build.sh release    -> universal (Apple silicon + Intel) build, notarized and zipped in dist/ for GitHub
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -63,9 +63,15 @@ lipo -create build/obj/PeekyFolders-* -output "$APP/Contents/MacOS/PeekyFolders"
 cp Resources/Extension-Info.plist "$APPEX/Contents/Info.plist"
 cp Resources/App-Info.plist "$APP/Contents/Info.plist"
 
-echo "• Signing (ad-hoc)"
-codesign --force --sign - --entitlements Resources/Extension.entitlements "$APPEX"
-codesign --force --sign - "$APP"
+SIGN=(--sign -)
+if [[ "$MODE" == "release" ]]; then
+  DEV_ID="$(security find-identity -v -p codesigning | awk '/"Developer ID Application:/ {print $2; exit}')"
+  [[ -n "$DEV_ID" ]] || { echo "error: a release needs a Developer ID Application certificate" >&2; exit 1; }
+  SIGN=(--sign "$DEV_ID" --options runtime --timestamp)
+fi
+echo "• Signing (${SIGN[1]})"
+codesign --force "${SIGN[@]}" --entitlements Resources/Extension.entitlements "$APPEX"
+codesign --force "${SIGN[@]}" "$APP"
 codesign --verify --deep --strict "$APP"
 echo "✓ Built $APP $VERSION ($(lipo -archs "$APP/Contents/MacOS/PeekyFolders"))"
 
@@ -85,6 +91,14 @@ fi
 
 if [[ "$MODE" == "release" ]]; then
   mkdir -p dist
+  # Release archives are notarized: Apple checks the upload, and the stapled ticket lets the app
+  # open without a warning, even offline. The login is stored in the keychain profile.
+  NOTARY_ZIP="build/obj/notarize.zip"
+  ditto -c -k --norsrc --keepParent "$APP" "$NOTARY_ZIP"
+  xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "${NOTARY_PROFILE:-minicrab-notary}" --wait | tee "build/obj/notary.log"
+  grep -q "status: Accepted" "build/obj/notary.log"
+  xcrun stapler staple "$APP"
+  spctl --assess --type execute --verbose "$APP"
   ZIP="dist/PeekyFolders-$VERSION.zip"
   rm -f "$ZIP" "$ZIP.sha256"
   # ditto keeps the code signature intact (plain zip can break it); --norsrc leaves out

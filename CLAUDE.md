@@ -24,7 +24,8 @@ built with `swiftc` from `build.sh`; there's no Xcode project. Repo: github.com/
 
 1. Bump `CFBundleShortVersionString` and `CFBundleVersion` in **both** `Resources/App-Info.plist`
    and `Resources/Extension-Info.plist` with `sed`. PlistBuddy reformats the whole file.
-2. Run `./build.sh release`. It builds a universal app and writes `dist/PeekyFolders-<version>.zip`
+2. Run `./build.sh release`. It builds a universal app, signs it with Developer ID, notarizes it
+   (keychain profile `minicrab-notary`) and writes `dist/PeekyFolders-<version>.zip`
    plus a `.sha256`.
 3. Commit, `git tag -a v<version>`, `git push --follow-tags`.
 4. `gh release create v<version> dist/PeekyFolders-<version>.zip dist/PeekyFolders-<version>.zip.sha256`.
