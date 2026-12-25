@@ -265,6 +265,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Renders a view on the window background. A view alone comes out transparent, which makes its
+/// dark text unreadable on GitHub's dark theme.
+func writePNG(of view: NSView, to url: URL) {
+    guard let content = view.bitmapImageRepForCachingDisplay(in: view.bounds),
+          let page = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+    view.cacheDisplay(in: view.bounds, to: content)
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: page)
+    NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+        NSColor.windowBackgroundColor.setFill()
+        view.bounds.fill()
+        content.draw(in: view.bounds, from: .zero, operation: .sourceOver, fraction: 1,
+                     respectFlipped: false, hints: nil)
+    }
+    NSGraphicsContext.current = nil
+    try? page.representation(using: .png, properties: [:])?.write(to: url)
+}
+
 /// Developer aid: `PeekyFolders --snapshot <folder-or-archive> <out.png> [list|icons]`
 /// renders the browser off-screen to a PNG (no Screen Recording permission needed).
 func runSnapshot(_ args: [String]) -> Never {
@@ -283,10 +300,7 @@ func runSnapshot(_ args: [String]) -> Never {
         // Give folder sizes and thumbnails a moment to arrive.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             browser.layoutSubtreeIfNeeded()
-            if let rep = browser.bitmapImageRepForCachingDisplay(in: browser.bounds) {
-                browser.cacheDisplay(in: browser.bounds, to: rep)
-                try? rep.representation(using: .png, properties: [:])?.write(to: out)
-            }
+            writePNG(of: browser, to: out)
             s.viewMode = savedMode
             exit(status)
         }
@@ -310,10 +324,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--welcome-snapshot") {
     window.backgroundColor = .windowBackgroundColor
     window.contentView = view
     view.layoutSubtreeIfNeeded()
-    if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
-        view.cacheDisplay(in: view.bounds, to: rep)
-        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
-    }
+    writePNG(of: view, to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
     exit(0)
 }
 if let i = CommandLine.arguments.firstIndex(of: "--snapshot") {
