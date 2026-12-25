@@ -5,6 +5,7 @@
 #
 #   ./build.sh            -> build/Peeky Folders.app for this Mac
 #   ./build.sh install    -> build, then replace ~/Applications/Peeky Folders.app
+#   ./build.sh test       -> run the checks in Tests/
 #   ./build.sh release    -> universal (Apple silicon + Intel) build, notarized and zipped in dist/ for GitHub
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -45,6 +46,14 @@ compile() {
     -import-objc-header Sources/Shared/libarchive_shim.h -larchive -lbz2 \
     -module-name "$module" "$@" -o "$out"
 }
+
+# Checks run first for releases, too: nothing is shipped when one fails.
+if [[ "$MODE" == "test" || "$MODE" == "release" ]]; then
+  compile "$(uname -m)" PeekyChecks build/obj/checks -framework QuickLookThumbnailing Sources/Shared/*.swift Tests/main.swift
+  build/obj/checks
+  rm build/obj/checks
+  [[ "$MODE" == "test" ]] && exit 0
+fi
 
 for arch in "${ARCHS[@]}"; do
   echo "• Compiling Quick Look extension ($arch)"

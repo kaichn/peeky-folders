@@ -17,6 +17,7 @@ int archive_read_next_header(struct archive *, struct archive_entry **);
 int archive_read_data_skip(struct archive *);
 ssize_t archive_read_data(struct archive *, void *buffer, size_t length);
 int archive_read_free(struct archive *);
+int archive_format(struct archive *);
 const char *archive_error_string(struct archive *);
 
 const char *archive_entry_pathname(struct archive_entry *);

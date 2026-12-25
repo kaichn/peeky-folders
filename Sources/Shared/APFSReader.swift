@@ -25,7 +25,7 @@ final class APFSReader {
         var bestXID = try block0.le64(16)
         let descBase = try block0.le64(112)
         let descBlocks = UInt64(try block0.le32(104) & 0x7FFF_FFFF)
-        if descBlocks < 4096 {
+        if descBlocks < 4096, descBase < Self.maxBlock {
             for b in 0..<descBlocks {
                 guard let blk = try? Bytes(disk.read((descBase + b) * blockSize, Int(blockSize))),
                       (try? blk.le32(24)) .map({ $0 & 0xFFFF == 1 }) == true,       // OBJECT_TYPE_NX_SUPERBLOCK
@@ -38,16 +38,27 @@ final class APFSReader {
         superblock = best
     }
 
+    /// Far beyond any real image, and small enough that byte offsets can't overflow.
+    private static let maxBlock: UInt64 = 1 << 44
+
     private func block(_ paddr: UInt64) throws -> Bytes {
-        Bytes(try disk.read(paddr * blockSize, Int(blockSize)))
+        guard paddr < Self.maxBlock else { throw DiskImageReader.ImageError.noFileSystem("damaged APFS volume") }
+        return Bytes(try disk.read(paddr * blockSize, Int(blockSize)))
     }
 
     /// Walks a B-tree and calls `visit(key, value)` for every leaf record.
     /// `child` maps a child pointer to a physical block (identity for physical trees,
     /// an object-map lookup for virtual ones).
-    private func walk(_ paddr: UInt64, child: (UInt64) -> UInt64?, depth: Int = 0,
+    private func walk(_ paddr: UInt64, child: (UInt64) -> UInt64?, visit: (Data, Data) throws -> Void) throws {
+        var seen = Set<UInt64>()
+        try walk(paddr, child: child, seen: &seen, visit: visit)
+    }
+
+    private func walk(_ paddr: UInt64, child: (UInt64) -> UInt64?, depth: Int = 0, seen: inout Set<UInt64>,
                       visit: (Data, Data) throws -> Void) throws {
         guard depth < 16 else { return }
+        // In a real tree every node has one parent. A repeat means a loop that would never end.
+        guard seen.insert(paddr).inserted else { throw DiskImageReader.ImageError.noFileSystem("damaged APFS volume") }
         let node = try block(paddr)
         let flags = try node.le16(32)
         let level = try node.le16(34)
@@ -75,7 +86,7 @@ final class APFSReader {
             if level == 0 {
                 try visit(key, val)
             } else if let next = child(Bytes(val).le64OrNil(0) ?? 0) {
-                try walk(next, child: child, depth: depth + 1, visit: visit)
+                try walk(next, child: child, depth: depth + 1, seen: &seen, visit: visit)
             }
         }
     }
@@ -110,8 +121,9 @@ final class APFSReader {
             throw DiskImageReader.ImageError.noFileSystem("APFS file tree not found")
         }
 
-        struct Rec { var parent: UInt64; var name: String; var isDir: Bool; var isLink: Bool }
-        var dirs: [UInt64: Rec] = [:]                // file_id -> where it lives
+        struct Rec { var id: UInt64; var parent: UInt64; var name: String; var isDir: Bool; var isLink: Bool }
+        var records: [Rec] = []                      // one per name: hard links share an id
+        var dirs: [UInt64: Rec] = [:]                // folder id -> where it lives
         var sizes: [UInt64: Int64] = [:]
         var mtimes: [UInt64: Date] = [:]
 
@@ -126,7 +138,9 @@ final class APFSReader {
                     .trimmingCharacters(in: CharacterSet(charactersIn: "\u{0}"))
                 let fileID = try v.le64(0)
                 let type = try v.le16(16) & 0x000F
-                dirs[fileID] = Rec(parent: objID, name: name, isDir: type == 4, isLink: type == 10)
+                let rec = Rec(id: fileID, parent: objID, name: name, isDir: type == 4, isLink: type == 10)
+                records.append(rec)
+                if rec.isDir { dirs[fileID] = rec }
             case 3:                                                             // APFS_TYPE_INODE
                 mtimes[objID] = Date(timeIntervalSince1970: TimeInterval(try v.le64(24)) / 1e9)
                 if let size = Self.inodeSize(v, val.count) { sizes[objID] = size }
@@ -146,9 +160,10 @@ final class APFSReader {
             paths[id] = p
             return p
         }
-        let items = dirs.compactMap { id, r -> ArchiveReader.Item? in
-            guard let p = path(id) else { return nil }
-            return ArchiveReader.Item(path: p, isDir: r.isDir, size: r.isDir ? nil : sizes[id], mtime: mtimes[id], isLink: r.isLink)
+        let items = records.compactMap { r -> ArchiveReader.Item? in
+            guard let parent = path(r.parent) else { return nil }
+            return ArchiveReader.Item(path: parent.isEmpty ? r.name : parent + "/" + r.name, isDir: r.isDir,
+                                      size: r.isDir ? nil : sizes[r.id], mtime: mtimes[r.id], isLink: r.isLink)
         }
         return (items, volumeName)
     }

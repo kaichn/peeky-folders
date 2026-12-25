@@ -38,9 +38,7 @@ Requires macOS 13 or later (Apple silicon or Intel).
 
 1. Download **PeekyFolders-x.y.zip** from the [latest release](https://github.com/kaichn/peeky-folders/releases/latest)
    and move **Peeky Folders.app** to Applications.
-2. Open it. The app isn't notarized, so macOS blocks it the first time: go to
-   System Settings → Privacy & Security and click **Open Anyway**
-   (or run `xattr -dr com.apple.quarantine "/Applications/Peeky Folders.app"`).
+2. Open it. The app is notarized by Apple; confirm once that you want to open it.
 
 <table>
   <tr>

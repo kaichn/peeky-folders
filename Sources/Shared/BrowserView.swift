@@ -42,6 +42,8 @@ final class BrowserView: NSView {
     private var pendingSizes = Set<ObjectIdentifier>()
     private var pendingThumbs = Set<ObjectIdentifier>()
     private var generation = 0
+    private var loadToken = Progress()       // cancelled when another item is loaded or the view goes away
+    private var loadingFolders = Set<ObjectIdentifier>()
     private var suppressSortCallback = false
     private var headerUpdateScheduled = false
 
@@ -79,7 +81,10 @@ final class BrowserView: NSView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    deinit { sizeQueue.cancelAllOperations() }
+    deinit {
+        sizeQueue.cancelAllOperations()
+        loadToken.cancel()
+    }
 
     /// e.g. "2 items" — used for logging.
     var itemCountDescription: String { "\(displayed.count) items" }
@@ -89,6 +94,10 @@ final class BrowserView: NSView {
     func load(url: URL, completion: ((Error?) -> Void)? = nil) {
         rootURL = url
         resetBackgroundWork()
+        loadToken.cancel()
+        let token = Progress()
+        loadToken = token
+        loadingFolders.removeAll()
         let showHidden = settings.showHidden
         let limitMB = settings.archiveLimitMB
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -112,14 +121,22 @@ final class BrowserView: NSView {
                         details = BundleInspector.details(url)
                     }
                     root.children = try FolderLoader.children(of: root, showHidden: showHidden)
+                    // Bundles often hold a single folder ("Contents"); load down to where the preview opens.
+                    var level = root
+                    while root.browsesPackages, let kids = level.children, kids.count == 1, kids[0].isFolderLike {
+                        level = kids[0]
+                        level.children = try? FolderLoader.children(of: level, showHidden: showHidden)
+                    }
                     return (root, false, nil, details)
                 }
                 let limit = Int64(limitMB) * 1_048_576
                 if limit > 0, let fileSize, fileSize > limit { throw ArchiveError.tooLarge(fileSize, limit) }
-                return (try ArchiveReader.list(url: url, showHidden: showHidden), true, fileSize, [])
+                return (try ArchiveReader.list(url: url, showHidden: showHidden) { token.isCancelled }, true, fileSize, [])
             }
             DispatchQueue.main.async {
                 guard let self else { return }
+                // Something else was loaded meanwhile: don't replace it with this older result.
+                guard !token.isCancelled else { completion?(nil); return }
                 switch result {
                 case .success(let (root, archive, fileSize, details)):
                     self.isArchive = archive
@@ -132,7 +149,7 @@ final class BrowserView: NSView {
                     // and apps in "Contents": open at the first level with real content.
                     if archive || root.browsesPackages {
                         while let only = self.stack.last?.children, only.count == 1, only[0].isFolderLike,
-                              !self.loadedChildren(only[0]).isEmpty {
+                              !(only[0].children ?? []).isEmpty {
                             self.stack.append(only[0])
                         }
                     }
@@ -167,13 +184,35 @@ final class BrowserView: NSView {
         messageLabel.isHidden = false
     }
 
+    /// A folder's children, or none while a background load is still reading them.
     private func loadedChildren(_ e: Entry) -> [Entry] {
-        if e.children == nil, e.fileURL != nil {
-            let kids = (try? FolderLoader.children(of: e, showHidden: settings.showHidden)) ?? []
-            e.children = sorted(kids)
-            scheduleSizes(e.children!)
-        }
+        if e.children == nil, e.fileURL != nil { loadChildren(of: e) }
         return e.children ?? []
+    }
+
+    private func loadChildren(of e: Entry) {
+        guard loadingFolders.insert(ObjectIdentifier(e)).inserted else { return }
+        let token = loadToken, showHidden = settings.showHidden, order = sortOrder
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { Self.sorted(try FolderLoader.children(of: e, showHidden: showHidden), by: order) }
+            DispatchQueue.main.async {
+                guard let self, !token.isCancelled else { return }
+                self.loadingFolders.remove(ObjectIdentifier(e))
+                switch result {
+                case .success(let kids):
+                    e.children = order == self.sortOrder ? kids : self.sorted(kids)
+                case .failure(let error):
+                    e.children = []
+                    e.loadError = error.localizedDescription
+                }
+                if e === self.stack.last {
+                    self.showCurrent()
+                } else {
+                    self.outline.reloadItem(e, reloadChildren: true)
+                    self.scheduleSizes(e.children!)
+                }
+            }
+        }
     }
 
     // MARK: - Navigation
@@ -186,8 +225,8 @@ final class BrowserView: NSView {
         outline.scrollRowToVisible(0)
         scheduleSizes(displayed)
 
-        messageLabel.stringValue = isArchive ? "This archive is empty." : "This folder is empty."
-        messageLabel.isHidden = !displayed.isEmpty
+        messageLabel.stringValue = current.loadError ?? (isArchive ? "This archive is empty." : "This folder is empty.")
+        messageLabel.isHidden = !displayed.isEmpty || current.children == nil
         backButton.isHidden = stack.count < 2
         titleLabel.stringValue = stack.map(\.name).joined(separator: " › ")
         headerIcon.image = stack.count <= startDepth ? rootIcon : IconCache.icon(for: current)
@@ -224,8 +263,15 @@ final class BrowserView: NSView {
 
     // MARK: - Sorting
 
-    private func sorted(_ list: [Entry]) -> [Entry] {
-        let key = settings.sortKey, asc = settings.sortAscending, foldersOnTop = settings.foldersOnTop
+    private struct SortOrder: Equatable { var key: String, ascending: Bool, foldersOnTop: Bool }
+    private var sortOrder: SortOrder {
+        SortOrder(key: settings.sortKey, ascending: settings.sortAscending, foldersOnTop: settings.foldersOnTop)
+    }
+
+    private func sorted(_ list: [Entry]) -> [Entry] { Self.sorted(list, by: sortOrder) }
+
+    private nonisolated static func sorted(_ list: [Entry], by order: SortOrder) -> [Entry] {
+        let key = order.key, asc = order.ascending, foldersOnTop = order.foldersOnTop
         return list.sorted { a, b in
             if foldersOnTop, a.isFolderLike != b.isFolderLike { return a.isFolderLike }
             let r: ComparisonResult
@@ -242,7 +288,7 @@ final class BrowserView: NSView {
         }
     }
 
-    private static func compare<T: Comparable>(_ a: T, _ b: T) -> ComparisonResult {
+    private nonisolated static func compare<T: Comparable>(_ a: T, _ b: T) -> ComparisonResult {
         a < b ? .orderedAscending : (a > b ? .orderedDescending : .orderedSame)
     }
 
@@ -255,9 +301,16 @@ final class BrowserView: NSView {
     private func resortAll() {
         guard let root = stack.first else { return }
         sortTree(root)
+        let listSelection = outline.selectedRowIndexes.compactMap { outline.item(atRow: $0) as? Entry }
+        let gridSelection = grid.selectionIndexPaths.compactMap { $0.item < displayed.count ? displayed[$0.item] : nil }
         displayed = stack.last?.children ?? []
         outline.reloadData()
         grid.reloadData()
+        // The rows moved: keep the same items selected.
+        outline.selectRowIndexes(IndexSet(listSelection.map { outline.row(forItem: $0) }.filter { $0 >= 0 }), byExtendingSelection: false)
+        grid.selectionIndexPaths = Set(gridSelection.compactMap { e in
+            displayed.firstIndex { $0 === e }.map { IndexPath(item: $0, section: 0) }
+        })
     }
 
     // MARK: - Background work (folder sizes, thumbnails)
@@ -291,6 +344,8 @@ final class BrowserView: NSView {
                         e.size = size
                         e.itemCount = count
                     }
+                    // Folder sizes arrive after sorting, so sort again once the last one is in.
+                    if self.pendingSizes.isEmpty, ["size", "items"].contains(self.settings.sortKey) { self.resortAll() }
                     self.refresh(e)
                 }
             }
@@ -363,9 +418,13 @@ final class BrowserView: NSView {
     private func updateHeader() {
         guard !stack.isEmpty else { return }
         let n = displayed.count
+        if stack.last?.children == nil {
+            subtitleLabel.stringValue = "Loading…"
+            return showDetails()
+        }
         var parts = [n == 1 ? "1 item" : "\(n) items"]
         let anyPending = displayed.contains { pendingSizes.contains(ObjectIdentifier($0)) }
-        let total = displayed.compactMap(\.size).reduce(0, +)
+        let total = displayed.compactMap(\.size).reduce(Int64(0)) { $0.addingSize($1) }
         if anyPending {
             parts.append("\(Self.bytes(total)) so far…")
         } else if displayed.contains(where: { $0.size != nil }) {
@@ -646,8 +705,9 @@ final class BrowserView: NSView {
             host.submenu = sub
             m.addItem(host)
         }
-        addChoice(m, "Archive Size Limit", [("100 MB", 100), ("500 MB", 500), ("1 GB", 1024), ("4 GB", 4096), ("No Limit", 0)], current: s.archiveLimitMB) { v in
+        addChoice(m, "Archive Size Limit", [("100 MB", 100), ("500 MB", 500), ("1 GB", 1024), ("4 GB", 4096), ("No Limit", 0)], current: s.archiveLimitMB) { [weak self] v in
             s.archiveLimitMB = v
+            if self?.stack.isEmpty == true { self?.reloadRoot() }      // it was over the old limit
         }
         gearButton.menu = m
     }

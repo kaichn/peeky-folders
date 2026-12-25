@@ -22,7 +22,7 @@ final class HFSPlusReader {
             if count > 0 { extents.append((start, count)) }
         }
         catalogExtents = extents
-        guard blockSize >= 512, !extents.isEmpty else { throw DiskImageReader.ImageError.noFileSystem("empty HFS+ catalog") }
+        guard blockSize >= 512, blockSize <= 1 << 24, !extents.isEmpty else { throw DiskImageReader.ImageError.noFileSystem("empty HFS+ catalog") }
     }
 
     /// Reads bytes from the catalog file, following its extents.
@@ -52,8 +52,9 @@ final class HFSPlusReader {
         let nodeSize = Int(try header.u16(14 + 18))
         guard nodeSize >= 512 else { throw DiskImageReader.ImageError.noFileSystem("bad HFS+ catalog") }
 
-        struct Node { var parent: UInt32; var name: String; var isDir: Bool; var size: Int64?; var mtime: Date?; var isLink = false }
+        struct Node { var parent: UInt32; var name: String; var isDir: Bool; var size: Int64?; var mtime: Date?; var isLink = false; var linkTo: UInt32? }
         var byID: [UInt32: Node] = [:]
+        var linkedSizes: [UInt32: Int64?] = [:]          // hard link number -> size of the shared file
         var volumeName = ""
         var nodeIndex = firstLeaf
         var seen = Set<UInt32>()
@@ -70,7 +71,8 @@ final class HFSPlusReader {
                 let nameLength = Int(try node.u16(start + 6))
                 var units: [UInt16] = []
                 for k in 0..<nameLength { units.append(try node.u16(start + 8 + k * 2)) }
-                let name = String(decoding: units, as: UTF16.self)
+                // Finder shows ":" in a name as "/", and HFS+ stores it that way.
+                let name = String(decoding: units, as: UTF16.self).replacingOccurrences(of: "/", with: ":")
                 let rec = start + 2 + keyLength
                 let type = try node.u16(rec)
                 func date(_ o: Int) -> Date? {
@@ -84,9 +86,14 @@ final class HFSPlusReader {
                     byID[id] = Node(parent: parent, name: name, isDir: true, size: nil, mtime: date(16))
                 case 2:                                           // file
                     let id = try node.u32(rec + 8)
-                    let size = Int64(bitPattern: try node.u64(rec + 88))
+                    // Compressed files keep their data elsewhere (UF_COMPRESSED), so the fork size says 0.
+                    let isCompressed = try node.u8(rec + 41) & 0x20 != 0
+                    let size = isCompressed ? nil : Int64(bitPattern: try node.u64(rec + 88))
                     let isLink = try node.u32(rec + 48) == 0x736C_6E6B           // Finder type "slnk"
-                    byID[id] = Node(parent: parent, name: name, isDir: false, size: size, mtime: date(16), isLink: isLink)
+                    // Hard links ("hlnk") point to "iNode<number>" in a private folder.
+                    let linkTo = try node.u32(rec + 48) == 0x686C_6E6B ? try node.u32(rec + 44) : nil
+                    if name.hasPrefix("iNode"), let number = UInt32(name.dropFirst(5)) { linkedSizes[number] = size }
+                    byID[id] = Node(parent: parent, name: name, isDir: false, size: size, mtime: date(16), isLink: isLink, linkTo: linkTo)
                 default:
                     break                                         // thread records
                 }
@@ -106,7 +113,8 @@ final class HFSPlusReader {
         }
         let items = byID.compactMap { id, n -> ArchiveReader.Item? in
             guard id != 2, let p = path(id) else { return nil }
-            return ArchiveReader.Item(path: p, isDir: n.isDir, size: n.size, mtime: n.mtime, isLink: n.isLink)
+            let size = n.linkTo.map { linkedSizes[$0] ?? nil } ?? n.size
+            return ArchiveReader.Item(path: p, isDir: n.isDir, size: size, mtime: n.mtime, isLink: n.isLink)
         }
         return (items, volumeName)
     }

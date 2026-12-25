@@ -42,7 +42,7 @@ enum DiskImageReader {
         let dataForkOffset = try koly.u64(24)
         let xmlOffset = try koly.u64(216)
         let xmlLength = try koly.u64(224)
-        guard xmlLength > 0, xmlLength < 64 << 20 else { throw ImageError.notUDIF }
+        guard xmlLength > 0, xmlLength < 64 << 20, xmlOffset < fileSize else { throw ImageError.notUDIF }
         try file.seek(toOffset: xmlOffset)
         let xml = try file.read(upToCount: Int(xmlLength)) ?? Data()
         guard let plist = try PropertyListSerialization.propertyList(from: xml, format: nil) as? [String: Any],
@@ -97,6 +97,7 @@ final class PartitionReader {
     private let file: FileHandle
     private let chunks: [Chunk]
     let length: UInt64
+    private static let maxSectors: UInt64 = 1 << 44
     private var cache: [Int: Data] = [:]
     private var cacheOrder: [Int] = []
 
@@ -112,10 +113,18 @@ final class PartitionReader {
             let o = 204 + i * 40
             let type = try t.u32(o)
             if type == 0xFFFF_FFFF || type == 0x7FFF_FFFE { continue }        // end marker, comment
-            chunks.append(Chunk(type: type, start: try t.u64(o + 8) * 512, length: try t.u64(o + 16) * 512,
-                                fileOffset: dataForkOffset + dataOffset + (try t.u64(o + 24)),
-                                fileLength: try t.u64(o + 32)))
+            let start = try t.u64(o + 8), sectors = try t.u64(o + 16)
+            let offset = try t.u64(o + 24), fileLength = try t.u64(o + 32)
+            // Damaged images can claim any number. These limits are far beyond real ones (compressed
+            // chunks are about 1 MB) and keep the sums below from overflowing.
+            let isPlain = type <= 2
+            guard start < Self.maxSectors, sectors < (isPlain ? Self.maxSectors : 64 << 11),
+                  [dataForkOffset, dataOffset, offset].allSatisfy({ $0 < 1 << 60 }),
+                  fileLength < (isPlain ? 1 << 60 : 128 << 20) else { throw DiskImageReader.ImageError.notUDIF }
+            chunks.append(Chunk(type: type, start: start * 512, length: sectors * 512,
+                                fileOffset: dataForkOffset + dataOffset + offset, fileLength: fileLength))
         }
+        guard sectorCount < Self.maxSectors else { throw DiskImageReader.ImageError.notUDIF }
         self.chunks = chunks
         self.length = sectorCount * 512
     }
@@ -145,11 +154,22 @@ final class PartitionReader {
                 break
             }
             let chunk = chunks[i]
-            let data = try decompressed(i)
             let from = Int(pos - chunk.start)
-            let take = min(Int(end - pos), data.count - from)
-            guard take > 0 else { throw DiskImageReader.ImageError.notUDIF }
-            out.append(data[data.startIndex + from ..< data.startIndex + from + take])
+            var take = Int(min(end - pos, chunk.length - UInt64(from)))
+            switch chunk.type {
+            case 0, 2:                                                       // zero-fill, ignored
+                out.append(Data(count: take))
+            case 1:                                                          // stored as is, any length
+                guard UInt64(from + take) <= chunk.fileLength else { throw DiskImageReader.ImageError.notUDIF }
+                try file.seek(toOffset: chunk.fileOffset + UInt64(from))
+                guard let raw = try file.read(upToCount: take), raw.count == take else { throw DiskImageReader.ImageError.notUDIF }
+                out.append(raw)
+            default:
+                let data = try decompressed(i)
+                take = min(take, data.count - from)
+                guard take > 0 else { throw DiskImageReader.ImageError.notUDIF }
+                out.append(data[data.startIndex + from ..< data.startIndex + from + take])
+            }
             pos += UInt64(take)
         }
         return out
@@ -169,21 +189,16 @@ final class PartitionReader {
         if let d = cache[i] { return d }
         let c = chunks[i]
         let size = Int(c.length)
+        try file.seek(toOffset: c.fileOffset)
+        let raw = try file.read(upToCount: Int(c.fileLength)) ?? Data()
+        guard raw.count > 2, size > 0 else { throw DiskImageReader.ImageError.notUDIF }
         let data: Data
         switch c.type {
-        case 0x0000_0000, 0x0000_0002:                                       // zero-fill, ignored
-            data = Data(count: size)
-        default:
-            try file.seek(toOffset: c.fileOffset)
-            let raw = try file.read(upToCount: Int(c.fileLength)) ?? Data()
-            switch c.type {
-            case 0x0000_0001: data = raw
-            case 0x8000_0005: data = try Self.decode(raw.dropFirst(2), size, COMPRESSION_ZLIB)   // skip zlib header
-            case 0x8000_0007: data = try Self.decode(raw, size, COMPRESSION_LZFSE)
-            case 0x8000_0008: data = try Self.decode(raw, size, COMPRESSION_LZMA)
-            case 0x8000_0006: data = try Self.bunzip(raw, size)
-            default: throw DiskImageReader.ImageError.unsupportedChunk(c.type)
-            }
+        case 0x8000_0005: data = try Self.decode(raw.dropFirst(2), size, COMPRESSION_ZLIB)   // skip zlib header
+        case 0x8000_0007: data = try Self.decode(raw, size, COMPRESSION_LZFSE)
+        case 0x8000_0008: data = try Self.decode(raw, size, COMPRESSION_LZMA)
+        case 0x8000_0006: data = try Self.bunzip(raw, size)
+        default: throw DiskImageReader.ImageError.unsupportedChunk(c.type)
         }
         cache[i] = data
         cacheOrder.append(i)

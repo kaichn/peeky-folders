@@ -35,7 +35,7 @@ enum FolderLoader {
     }
 
     /// Recursive size of a folder using fts (much faster than FileManager enumeration).
-    /// Returns nil when cancelled.
+    /// Returns nil when cancelled, or when the folder itself can't be read.
     static func directorySize(path: String, isCancelled: () -> Bool) -> Int64? {
         guard let cpath = strdup(path) else { return nil }
         defer { free(cpath) }
@@ -49,7 +49,9 @@ enum FolderLoader {
             if n & 1023 == 0, isCancelled() { return nil }
             switch Int32(ent.pointee.fts_info) {
             case FTS_F, FTS_SL, FTS_SLNONE, FTS_DEFAULT:
-                if let st = ent.pointee.fts_statp { total += Int64(st.pointee.st_size) }
+                if let st = ent.pointee.fts_statp { total = total.addingSize(Int64(st.pointee.st_size)) }
+            case FTS_DNR, FTS_ERR, FTS_NS:
+                if ent.pointee.fts_level == 0 { return nil }
             default:
                 break
             }

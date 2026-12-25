@@ -19,6 +19,7 @@ final class Entry: NSObject {
     var icon: NSImage?
     var thumbnail: NSImage?
     var thumbnailSide: CGFloat = 0  // largest side requested so far
+    var loadError: String?          // why a real folder could not be listed
     var browsesPackages = false     // inside an app bundle, nested bundles open like folders too
 
     init(name: String, fileURL: URL?, archivePath: String?, isDirectory: Bool, isPackage: Bool,
@@ -40,6 +41,14 @@ final class Entry: NSObject {
     var isFolderLike: Bool { isDirectory && (!isPackage || browsesPackages) }
 
     var displayPath: String { fileURL?.path ?? archivePath ?? name }
+}
+
+extension Int64 {
+    /// Adds file sizes. Damaged files can claim absurd ones, so this never overflows or shrinks.
+    func addingSize(_ other: Int64) -> Int64 {
+        let (sum, overflow) = addingReportingOverflow(Swift.max(0, other))
+        return overflow ? .max : sum
+    }
 }
 
 enum IconCache {

@@ -44,13 +44,17 @@ enum PackageReader {
         }
 
         var items: [ArchiveReader.Item] = []
+        var unreadable: Error?
         for (name, data) in files where (name as NSString).lastPathComponent == "Bom" {
             let comp = (name as NSString).deletingLastPathComponent
             let location = components[comp]?.location ?? "/"
-            for item in try BomReader.items(data) {
-                items.append(rebase(item, onto: location))
+            do {
+                items += try BomReader.items(data).map { rebase($0, onto: location) }
+            } catch {
+                unreadable = error
             }
         }
+        if let unreadable, items.isEmpty { throw unreadable }
         guard !items.isEmpty || !files.isEmpty else {
             throw ArchiveError.cannotOpen("this doesn't look like an installer package")
         }
@@ -65,6 +69,7 @@ enum PackageReader {
             if let title = files["Distribution"].flatMap(distributionTitle) { details.append(Detail(text: title)) }
             details.append(Detail(text: "\(comps.count) packages"))
         }
+        if unreadable != nil { details.append(Detail(text: "Some file lists couldn't be read", warning: true)) }
         details.append(signatureDetail(url))
         if components.values.contains(where: \.scripts) {
             details.append(Detail(text: "Runs install scripts", warning: true))
@@ -88,7 +93,7 @@ enum PackageReader {
 
     private static func parsePackageInfo(_ data: Data) -> Component {
         var c = Component()
-        guard let doc = try? XMLDocument(data: data), let root = doc.rootElement() else { return c }
+        guard let doc = try? XMLDocument(data: data, options: .nodeLoadExternalEntitiesNever), let root = doc.rootElement() else { return c }
         c.id = root.attribute(forName: "identifier")?.stringValue ?? ""
         c.version = root.attribute(forName: "version")?.stringValue ?? ""
         c.location = root.attribute(forName: "install-location")?.stringValue ?? "/"
@@ -101,7 +106,7 @@ enum PackageReader {
     }
 
     private static func distributionTitle(_ data: Data) -> String? {
-        guard let doc = try? XMLDocument(data: data),
+        guard let doc = try? XMLDocument(data: data, options: .nodeLoadExternalEntitiesNever),
               let title = try? doc.nodes(forXPath: "//title").first?.stringValue?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
               !title.isEmpty, !title.hasPrefix("SU_") else { return nil }
@@ -126,7 +131,7 @@ enum PackageReader {
         try? fh.seek(toOffset: UInt64(headerSize))
         guard let tocZ = try? fh.read(upToCount: Int(tocCompressed)), tocZ.count > 2,
               let toc = try? (tocZ.dropFirst(2) as NSData).decompressed(using: .zlib) as Data,
-              let doc = try? XMLDocument(data: toc) else { return Detail(text: "Signature unknown") }
+              let doc = try? XMLDocument(data: toc, options: .nodeLoadExternalEntitiesNever) else { return Detail(text: "Signature unknown") }
 
         func number(_ xpath: String) -> Int? {
             (try? doc.nodes(forXPath: xpath).first?.stringValue).flatMap { $0.flatMap { Int($0) } }
@@ -150,6 +155,7 @@ enum PackageReader {
         let ckOffset = number("/xar/toc/checksum/offset") ?? 0
         let ckSize = number("/xar/toc/checksum/size") ?? 20
         func heapRead(_ offset: Int, _ size: Int) -> Data? {
+            guard offset >= 0, size > 0, size <= 1 << 20 else { return nil }
             try? fh.seek(toOffset: heap + UInt64(offset))
             return try? fh.read(upToCount: size)
         }

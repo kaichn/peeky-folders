@@ -29,7 +29,7 @@ built with `swiftc` from `build.sh`; there's no Xcode project. Repo: github.com/
    plus a `.sha256`.
 3. Commit, `git tag -a v<version>`, `git push --follow-tags`.
 4. `gh release create v<version> dist/PeekyFolders-<version>.zip dist/PeekyFolders-<version>.zip.sha256`.
-   Release notes list only what changed. The README covers install and Gatekeeper.
+   Release notes list only what changed. The README covers install.
    The user picks version numbers.
 
 ## Icon
@@ -43,6 +43,8 @@ built with `swiftc` from `build.sh`; there's no Xcode project. Repo: github.com/
 
 ## Testing
 
+- `./build.sh test` checks the file readers and the browser view (`Tests/main.swift`); `release` runs it
+  first. Every parser fix needs a check there.
 - `PeekyFolders --snapshot <folder-or-archive> out.png [list|icons]` renders the browser to a PNG,
   and `PeekyFolders --welcome-snapshot out.png` renders the welcome window. Neither needs Screen
   Recording permission.

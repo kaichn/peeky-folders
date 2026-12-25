@@ -19,14 +19,15 @@ enum ArchiveError: LocalizedError {
 enum ArchiveReader {
     struct Item { var path: String; var isDir: Bool; var size: Int64?; var mtime: Date?; var isLink = false }
 
-    static func list(url: URL, showHidden: Bool) throws -> Entry {
+    /// `isCancelled` is asked between entries, and while a single compressed file is unpacked.
+    static func list(url: URL, showHidden: Bool, isCancelled: () -> Bool = { false }) throws -> Entry {
         let items: [Item]
         if isSingleCompressedFile(url) {
             // foo.txt.gz is not an archive: show the single file inside.
             let inner = url.deletingPathExtension().lastPathComponent
-            items = try read(url, raw: true).map { Item(path: inner, isDir: false, size: $0.size, mtime: $0.mtime) }
+            items = try read(url, raw: true, isCancelled).map { Item(path: inner, isDir: false, size: $0.size, mtime: $0.mtime) }
         } else {
-            items = try read(url, raw: false)
+            items = try read(url, raw: false, isCancelled)
         }
         return buildTree(items, rootName: url.lastPathComponent, showHidden: showHidden)
     }
@@ -39,7 +40,7 @@ enum ArchiveReader {
         return !name.contains(".tar.") && !name.contains(".cpio.")
     }
 
-    private static func read(_ url: URL, raw: Bool) throws -> [Item] {
+    private static func read(_ url: URL, raw: Bool, _ isCancelled: () -> Bool) throws -> [Item] {
         guard let a = archive_read_new() else { throw ArchiveError.cannotOpen("out of memory") }
         defer { archive_read_free(a) }
         archive_read_support_filter_all(a)
@@ -54,6 +55,7 @@ enum ArchiveReader {
         var items: [Item] = []
         var entry: OpaquePointer?
         while true {
+            if isCancelled() { throw CancellationError() }
             let r = archive_read_next_header(a, &entry)
             if r == 1 { break }                          // ARCHIVE_EOF
             if r < -20 {                                 // ARCHIVE_FAILED / ARCHIVE_FATAL
@@ -66,17 +68,19 @@ enum ArchiveReader {
             var size: Int64? = archive_entry_size_is_set(e) != 0 ? archive_entry_size(e) : nil
             if raw {
                 // Raw streams don't record their size; decompress once to count it.
-                var total: Int64 = 0
+                var total: Int64? = 0
                 var buffer = [UInt8](repeating: 0, count: 1 << 16)
                 while true {
                     let n = buffer.withUnsafeMutableBytes { archive_read_data(a, $0.baseAddress, $0.count) }
+                    if n < 0 { total = nil }                 // damaged: the real size is unknown
                     if n <= 0 { break }
-                    total += Int64(n)
+                    total! += Int64(n)
+                    if isCancelled() { throw CancellationError() }
                 }
                 size = total
             }
             items.append(Item(
-                path: decodeName(e),
+                path: decodeName(e, in: a),
                 isDir: isDir,
                 size: size,
                 mtime: archive_entry_mtime_is_set(e) != 0 ? Date(timeIntervalSince1970: TimeInterval(archive_entry_mtime(e))) : nil,
@@ -104,12 +108,12 @@ enum ArchiveReader {
         while true {
             let r = archive_read_next_header(a, &entry)
             guard r == 0 || r == -20, let e = entry else { break }      // ARCHIVE_OK or ARCHIVE_WARN
-            let name = decodeName(e)
+            let name = decodeName(e, in: a)
             names.append(name)
             guard wanted(name) else { archive_read_data_skip(a); continue }
             // Stop at the entry's recorded size: Apple's libarchive can return stale bytes past
             // the end of a compressed xar entry.
-            let limit = archive_entry_size_is_set(e) != 0 ? min(Int(archive_entry_size(e)), maxBytes) : maxBytes
+            let limit = archive_entry_size_is_set(e) != 0 ? min(max(0, Int(archive_entry_size(e))), maxBytes) : maxBytes
             var data = Data()
             var buffer = [UInt8](repeating: 0, count: 1 << 16)
             while data.count < limit {
@@ -128,9 +132,11 @@ enum ArchiveReader {
     /// for old Windows zips, but turns UTF-8 names from older Mac zips ("Grüße") into
     /// "Gr├╝├ƒe", and Shift-JIS/GBK names into nonsense. When a decoded name looks like
     /// mojibake, we re-encode it to CP437 to recover the original bytes and try again.
-    private static func decodeName(_ e: OpaquePointer) -> String {
+    private static func decodeName(_ e: OpaquePointer, in a: OpaquePointer) -> String {
         guard let p = archive_entry_pathname_utf8(e) ?? archive_entry_pathname(e) else { return "?" }
-        return repairEncoding(undoubled(String(cString: p)))
+        let name = String(cString: p)
+        let isXar = archive_format(a) & 0xFF0000 == 0xA0000
+        return repairEncoding(isXar ? undoubled(name) : name)
     }
 
     /// Apple's libarchive returns nested xar paths twice ("a.pkg/Boma.pkg/Bom"). Undo that.
@@ -160,10 +166,10 @@ enum ArchiveReader {
         return s
     }
 
-    /// Non-ASCII characters that aren't Latin letters (box drawing, Greek, symbols…).
+    /// Characters outside Latin text (box drawing, Greek, math…). Latin symbols such as º ° « are fine.
     private static func looksLikeMojibake(_ s: String) -> Bool {
         s.unicodeScalars.contains { v in
-            !v.isASCII && !((0xC0...0x24F).contains(v.value) && v.properties.isAlphabetic)
+            !v.isASCII && !(0xA0...0x24F).contains(v.value)
         }
     }
 
@@ -195,6 +201,7 @@ enum ArchiveReader {
             while p.hasPrefix("/") { p.removeFirst() }
             while p.hasSuffix("/") { p.removeLast() }
             if p.isEmpty || p == "." { continue }
+            if p.utf8.count(where: { $0 == UInt8(ascii: "/") }) > 256 { continue }   // crafted: would overflow the stack
             if !showHidden {
                 let comps = p.split(separator: "/")
                 if comps.contains(where: { $0.hasPrefix(".") || $0 == "__MACOSX" }) { continue }
@@ -240,7 +247,7 @@ enum ArchiveReader {
     @discardableResult
     private static func computeSizes(_ e: Entry) -> Int64 {
         guard let kids = e.children else { return e.size ?? 0 }
-        let total = kids.reduce(Int64(0)) { $0 + computeSizes($1) }
+        let total = kids.reduce(Int64(0)) { $0.addingSize(computeSizes($1)) }
         e.size = total
         e.itemCount = kids.count
         return total
