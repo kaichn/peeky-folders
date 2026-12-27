@@ -31,6 +31,7 @@
 - **Folder sizes** calculated in the background
 - **Browse into subfolders**, copy items or their paths
 - **Update check** against GitHub releases (once a day, can be turned off in the app menu)
+- **No uploads.** An anonymous usage count is optional and off by default
 
 ## Install
 

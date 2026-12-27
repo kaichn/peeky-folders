@@ -1,6 +1,6 @@
 import AppKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var welcome: NSWindow?
     private var browserWindows: [NSWindow] = []
     private var openedFiles = false
@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !openedFiles { showWelcome() }
         NSApp.activate(ignoringOtherApps: true)
         UpdateChecker.shared.checkInBackgroundIfDue()
+        UsageCount.sendIfDue()
     }
 
     func application(_ sender: NSApplication, open urls: [URL]) {
@@ -20,6 +21,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     // MARK: Actions
+
+    @objc func toggleUsageCount(_ sender: Any?) {
+        UsageCount.enabled.toggle()
+        UsageCount.sendIfDue()
+        if let w = welcome, w.isVisible { w.contentView = makeWelcomeView() }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(toggleUsageCount(_:)) { menuItem.state = UsageCount.enabled ? .on : .off }
+        return true
+    }
 
     @objc func showWelcome() {
         if welcome == nil {
@@ -76,13 +88,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         tryButton.keyEquivalent = "\r"
         tryButton.controlSize = .large
 
-        let stack = NSStackView(views: [icon, title, subtitle, steps, tryButton])
+        let usage = NSButton(checkboxWithTitle: "Share anonymous usage count. No uploads.",
+                             target: self, action: #selector(toggleUsageCount(_:)))
+        usage.state = UsageCount.enabled && !Self.freshInstallPreview ? .on : .off
+        usage.controlSize = .small
+        usage.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+
+        let stack = NSStackView(views: [icon, title, subtitle, steps, tryButton, usage])
         stack.orientation = .vertical
         stack.alignment = .centerX
         stack.spacing = 6
         stack.setCustomSpacing(12, after: icon)
         stack.setCustomSpacing(28, after: subtitle)
         stack.setCustomSpacing(28, after: steps)
+        stack.setCustomSpacing(14, after: tryButton)
         stack.edgeInsets = NSEdgeInsets(top: 44, left: 40, bottom: 28, right: 40)
         steps.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -80).isActive = true
         return stack
@@ -241,6 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 i.state = UpdateChecker.shared.checksAutomatically ? .on : .off
                 return i
             }(),
+            item("Share Anonymous Usage Count", #selector(toggleUsageCount(_:))),
             .separator(),
             item("Hide Peeky Folders", #selector(NSApplication.hide(_:)), "h"),
             item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
