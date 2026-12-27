@@ -36,6 +36,15 @@
 
 Requires macOS 13 or later (Apple silicon or Intel).
 
+**Homebrew:**
+
+```sh
+brew trust --cask kaichn/tap/peeky-folders   # Homebrew asks this for taps outside its own
+brew install --cask kaichn/tap/peeky-folders
+```
+
+**Download:**
+
 1. Download **PeekyFolders-x.y.zip** from the [latest release](https://github.com/kaichn/peeky-folders/releases/latest)
    and move **Peeky Folders.app** to Applications.
 2. Open it. The app is notarized by Apple; confirm once that you want to open it.
