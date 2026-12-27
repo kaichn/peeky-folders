@@ -160,6 +160,14 @@ check(wait(30) { finished == 2 } && rows().contains("b"), "an older, slower load
 browser.load(url: URL(fileURLWithPath: "/System/Applications/Calculator.app"))
 check(wait { rows().contains("MacOS") }, "apps open at their first real level")
 
+print("Usage count")
+let sent: [UsageCount.Signal: String] = [.install: "2026-11-30", .day: "2026-12-26", .month: "2026-12-01"]
+check(UsageCount.due(today: "2026-12-27") { _ in nil } == [.install, .day, .month], "a new install sends all three")
+check(UsageCount.due(today: "2026-12-26") { sent[$0] } == [], "nothing twice on one day")
+check(UsageCount.due(today: "2026-12-27") { sent[$0] } == [.day], "a new day sends only the day")
+check(UsageCount.due(today: "2027-01-01") { sent[$0] } == [.day, .month], "a new month sends day and month")
+check(!UsageCount.enabled, "off by default")
+
 sh("chmod 700 f/locked")
 try? fm.removeItem(at: tmp)
 print(failures == 0 ? "All checks passed" : "\(failures) FAILED")

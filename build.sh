@@ -49,7 +49,7 @@ compile() {
 
 # Checks run first for releases, too: nothing is shipped when one fails.
 if [[ "$MODE" == "test" || "$MODE" == "release" ]]; then
-  compile "$(uname -m)" PeekyChecks build/obj/checks -framework QuickLookThumbnailing Sources/Shared/*.swift Tests/main.swift
+  compile "$(uname -m)" PeekyChecks build/obj/checks -framework QuickLookThumbnailing Sources/Shared/*.swift Sources/App/UsageCount.swift Tests/main.swift
   build/obj/checks
   rm build/obj/checks
   [[ "$MODE" == "test" ]] && exit 0
